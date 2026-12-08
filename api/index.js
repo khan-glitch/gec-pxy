@@ -1,6 +1,4 @@
-export const config = {
-  api: { bodyParser: { sizeLimit: '10mb' } }
-};
+export const config = { api: { bodyParser: false } };
 
 export default async function handler(req, res) {
   res.setHeader('Access-Control-Allow-Origin', '*');
@@ -12,10 +10,27 @@ export default async function handler(req, res) {
   const BUCKET = 'gec_bucket';
   const path = req.url.replace(/^\/api/, '') || '/';
 
+  // With bodyParser disabled, req.body is never populated. Read the raw
+  // stream once and keep the bytes so they can be forwarded verbatim.
+  let rawBody;
+  if (req.method !== 'GET' && req.method !== 'HEAD') {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    rawBody = Buffer.concat(chunks);
+  }
+
   // ─── PHOTO BYTE UPLOAD ───
   if (path === '/photo-upload' && req.method === 'POST') {
-    const { base64, filename } = req.body || {};
+    let parsed;
+    try {
+      parsed = JSON.parse(rawBody.toString('utf8') || '{}');
+    } catch (e) {
+      return res.status(400).json({ error: 'Invalid JSON body' });
+    }
+
+    const { base64, filename } = parsed || {};
     if (!base64 || !filename) return res.status(400).json({ error: 'Missing base64 or filename' });
+
     try {
       const buffer = Buffer.from(base64.split(',')[1] || base64, 'base64');
       const up = await fetch(
@@ -30,8 +45,10 @@ export default async function handler(req, res) {
           body: buffer
         }
       );
+
       if (!up.ok) return res.status(500).json({ error: await up.text() });
-           return res.status(200).json({
+
+      return res.status(200).json({
         success: true,
         url: `${req.headers['x-forwarded-proto'] || 'https'}://${req.headers.host}/api/storage/v1/object/public/${BUCKET}/${encodeURIComponent(filename)}`
       });
@@ -40,21 +57,28 @@ export default async function handler(req, res) {
     }
   }
 
-  // ─── DB / REST PASS-THROUGH ───
+  // ─── DB / REST / EDGE FUNCTION PASS-THROUGH ───
   const target = SUPABASE_URL + path;
+
   try {
+    const headers = {
+      apikey: req.headers['apikey'] || '',
+      Authorization: req.headers['authorization'] || '',
+      'Content-Type': req.headers['content-type'] || 'application/json'
+    };
+
+    const prefer = req.headers['prefer'];
+    if (prefer) headers.Prefer = prefer;
+
+    const contentType = req.headers['content-type'];
+    if (contentType) headers['Content-Type'] = contentType;
+
     const response = await fetch(target, {
       method: req.method,
-      headers: {
-        'apikey': req.headers['apikey'] || '',
-        'Authorization': req.headers['authorization'] || '',
-        'Content-Type': 'application/json',
-        'Prefer': req.headers['prefer'] || ''
-      },
-      body: (req.method !== 'GET' && req.method !== 'HEAD' && req.body)
-        ? JSON.stringify(req.body)
-        : undefined
+      headers,
+      body: rawBody && rawBody.length > 0 ? rawBody : undefined
     });
+
     const buffer = await response.arrayBuffer();
     res.setHeader('Content-Type', response.headers.get('content-type') || 'application/json');
     res.status(response.status).send(Buffer.from(buffer));
