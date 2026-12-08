@@ -19,11 +19,14 @@ export default async function handler(req, res) {
     rawBody = Buffer.concat(chunks);
   }
 
+  // JSON.parse rejects a leading UTF-8 BOM; PowerShell's Out-File writes one.
+  const readJson = () => JSON.parse(rawBody.toString('utf8').replace(/^\uFEFF/, '') || '{}');
+
   // ─── PHOTO BYTE UPLOAD ───
   if (path === '/photo-upload' && req.method === 'POST') {
     let parsed;
     try {
-      parsed = JSON.parse(rawBody.toString('utf8') || '{}');
+      parsed = readJson();
     } catch (e) {
       return res.status(400).json({ error: 'Invalid JSON body' });
     }
@@ -33,6 +36,8 @@ export default async function handler(req, res) {
 
     try {
       const buffer = Buffer.from(base64.split(',')[1] || base64, 'base64');
+      if (buffer.length === 0) return res.status(400).json({ error: 'Decoded image is empty' });
+
       const up = await fetch(
         `${SUPABASE_URL}/storage/v1/object/${BUCKET}/${encodeURIComponent(filename)}`,
         {
@@ -40,7 +45,8 @@ export default async function handler(req, res) {
           headers: {
             apikey: req.headers['apikey'] || '',
             Authorization: req.headers['authorization'] || '',
-            'x-upsert': 'true'
+            'x-upsert': 'true',
+            'Content-Type': 'image/jpeg'
           },
           body: buffer
         }
@@ -50,6 +56,7 @@ export default async function handler(req, res) {
 
       return res.status(200).json({
         success: true,
+        bytes: buffer.length,
         url: `${req.headers['x-forwarded-proto'] || 'https'}://${req.headers.host}/api/storage/v1/object/public/${BUCKET}/${encodeURIComponent(filename)}`
       });
     } catch (e) {
@@ -69,9 +76,6 @@ export default async function handler(req, res) {
 
     const prefer = req.headers['prefer'];
     if (prefer) headers.Prefer = prefer;
-
-    const contentType = req.headers['content-type'];
-    if (contentType) headers['Content-Type'] = contentType;
 
     const response = await fetch(target, {
       method: req.method,
